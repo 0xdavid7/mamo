@@ -33,7 +33,9 @@ jobs:
       - run: cargo build --locked --release
       - name: Test live JSON output
         run: ./target/release/mamo --json --no-containers --interval 0.2 | jq -e '.memory_total > 0'
-      - name: Check installer
+      - name: Check installer and release script
         run: |
           sh -n install.sh
           sh tests/install.sh
+          bash -n scripts/release.sh
+          bash tests/release.sh

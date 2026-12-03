@@ -58,6 +58,8 @@ pub struct Network {
 #[derive(Clone, Serialize)]
 pub struct Process {
     pub pid: u32,
+    #[serde(skip_serializing)]
+    pub start_time: u64,
     pub user: String,
     pub name: String,
     pub cpu: f32,
@@ -173,6 +175,7 @@ impl Collector {
                 let io = p.disk_usage();
                 Some(Process {
                     pid: pid.as_u32(),
+                    start_time: p.start_time(),
                     user: users
                         .get_user_by_id(uid)
                         .map(|u| u.name().to_owned())

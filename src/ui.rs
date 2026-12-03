@@ -1,8 +1,11 @@
-use crate::metrics::{clean, percent, Snapshot};
+use crate::{
+    explain,
+    metrics::{clean, percent, Snapshot},
+};
 use ratatui::{
     layout::{Constraint, Layout},
     prelude::*,
-    widgets::{Block, Borders, Gauge, Paragraph},
+    widgets::{Block, Borders, Paragraph},
 };
 
 #[derive(Default)]
@@ -11,6 +14,15 @@ pub struct App {
     pub offset: usize,
     pub memory_sort: bool,
     pub paused: Option<Snapshot>,
+    pub hide_notes: bool,
+    pub selected: Option<crate::metrics::Process>,
+    pub selection_delta: isize,
+    pub review: Option<crate::control::Review>,
+    pub message: String,
+    pub review_scroll: u16,
+    pub search: String,
+    pub searching: bool,
+    pub stop_requests: std::collections::HashSet<(u32, u64)>,
 }
 pub fn human(mut value: f64) -> String {
     for unit in ["B", "KiB", "MiB", "GiB", "TiB"] {
@@ -27,7 +39,99 @@ fn heading(text: impl Into<String>) -> Line<'static> {
 fn text(value: impl Into<String>) -> Line<'static> {
     Line::raw(clean(&value.into()))
 }
+// Wrap notes into physical rows so scrolling remains accurate at narrow sizes.
+fn note(lines: &mut Vec<Line<'static>>, message: &str, width: u16) {
+    let limit = width.saturating_sub(4).max(1) as usize;
+    let mut row = String::new();
+    for word in message.split_whitespace() {
+        if !row.is_empty() && row.len() + word.len() + 1 > limit {
+            lines.push(Line::styled(
+                format!("  {row}"),
+                Style::default().fg(Color::DarkGray),
+            ));
+            row.clear();
+        }
+        if !row.is_empty() {
+            row.push(' ');
+        }
+        row.push_str(word);
+    }
+    if !row.is_empty() {
+        lines.push(Line::styled(
+            format!("  {row}"),
+            Style::default().fg(Color::DarkGray),
+        ));
+    }
+}
+
+fn network_notes(lines: &mut Vec<Line<'static>>, width: u16) {
+    note(
+        lines,
+        "Down arrow = received; up arrow = sent. KiB/s = 1,024 bytes/second, not bits/second.",
+        width,
+    );
+    note(lines, "Rates are current traffic, not connection speed. VPN and physical interfaces may count the same traffic: do not add them together. 0 B/s means idle during this sample.", width);
+    note(
+        lines,
+        explain::network_platform(std::env::consts::OS),
+        width,
+    );
+}
+
+// Reserve room for the labels so all overview meters share the same 0–100% track.
+fn meter(label: String, value: f64, width: u16) -> Line<'static> {
+    let track_width = width.saturating_sub(40) as usize;
+    let filled = ((value / 100.0).clamp(0.0, 1.0) * track_width as f64).round() as usize;
+    let color = if value >= 90.0 {
+        Color::Yellow
+    } else {
+        Color::Green
+    };
+    Line::from(vec![
+        Span::raw("["),
+        Span::styled("█".repeat(filled), Style::default().fg(color)),
+        Span::styled(
+            "░".repeat(track_width - filled),
+            Style::default().fg(Color::DarkGray),
+        ),
+        Span::raw(format!("] {label}")),
+    ])
+}
 impl App {
+    pub fn record_stop_request(&mut self, target: &crate::metrics::Process) {
+        self.stop_requests.insert((target.pid, target.start_time));
+        self.selected = None;
+        self.selection_delta = 0;
+    }
+
+    pub fn set_search(&mut self, query: String) {
+        self.search = query;
+        self.selected = None;
+        self.selection_delta = 0;
+        self.offset = 0;
+        self.message.clear();
+    }
+
+    pub fn edit_search(&mut self, key: crossterm::event::KeyCode) {
+        use crossterm::event::KeyCode;
+        let mut query = self.search.clone();
+        match key {
+            KeyCode::Enter => self.searching = false,
+            KeyCode::Esc => {
+                self.searching = false;
+                query.clear();
+            }
+            KeyCode::Backspace => {
+                query.pop();
+            }
+            KeyCode::Char(c) if !c.is_control() && query.chars().count() < 128 => query.push(c),
+            _ => {}
+        }
+        if query != self.search {
+            self.set_search(query);
+        }
+    }
+
     pub fn render(&mut self, frame: &mut Frame, snapshot: &Snapshot, scope: &str) {
         let s = self.paused.as_ref().unwrap_or(snapshot);
         let area = frame.area();
@@ -56,8 +160,14 @@ impl App {
         );
         frame.render_widget(Paragraph::new(vec![heading(title), text(tabs)]), header);
         frame.render_widget(
-            Paragraph::new("q quit · 1–4/Tab views · ↑↓/j/k scroll · c/m sort · Space pause")
-                .style(Style::default().bg(Color::DarkGray)),
+            Paragraph::new(if self.searching {
+                format!("Search name: {}▏ · Enter apply · Esc clear", self.search)
+            } else if self.page == 1 {
+                "/ search · ↑↓ select · x stop · c/m sort · Tab views · q quit".into()
+            } else {
+                "q quit · h notes · 1–4/Tab views · ↑↓ scroll · c/m sort · Space pause".into()
+            })
+            .style(Style::default().bg(Color::DarkGray)),
             footer,
         );
         if area.width < 60 || area.height < 16 {
@@ -71,6 +181,21 @@ impl App {
             frame.render_widget(Paragraph::new("Collecting first sample…"), body);
             return;
         }
+        if let Some(review) = &self.review {
+            frame.render_widget(
+                Paragraph::new(review.details.clone())
+                    .scroll((self.review_scroll, 0))
+                    .wrap(ratatui::widgets::Wrap { trim: false })
+                    .block(Block::bordered().title("Stop? · y confirm · Esc cancel · ↑↓ scroll")),
+                body,
+            );
+            return;
+        }
+        self.stop_requests.retain(|&(pid, start_time)| {
+            s.processes
+                .iter()
+                .any(|p| p.pid == pid && p.start_time == start_time)
+        });
         let mut processes = s.processes.clone();
         processes.sort_by(|a, b| {
             if self.memory_sort {
@@ -78,7 +203,9 @@ impl App {
             } else {
                 b.cpu.total_cmp(&a.cpu)
             }
+            .then_with(|| a.pid.cmp(&b.pid))
         });
+        let mut selected_row = None;
         let mut lines = Vec::new();
         let content = if self.page == 0 {
             let [meters, content] =
@@ -93,17 +220,18 @@ impl App {
                 (
                     1,
                     format!(
-                        "RAM {} / {} · {:.1}%",
+                        "RAM {:.1}% · {} / {}",
+                        percent(s.memory_used, s.memory_total),
                         human(s.memory_used as f64),
-                        human(s.memory_total as f64),
-                        percent(s.memory_used, s.memory_total)
+                        human(s.memory_total as f64)
                     ),
                     percent(s.memory_used, s.memory_total),
                 ),
                 (
                     2,
                     format!(
-                        "Swap {} / {}",
+                        "Swap {:.1}% · {} / {}",
+                        percent(s.swap_used, s.swap_total),
                         human(s.swap_used as f64),
                         human(s.swap_total as f64)
                     ),
@@ -111,14 +239,7 @@ impl App {
                 ),
             ] {
                 frame.render_widget(
-                    Gauge::default()
-                        .ratio((value / 100.0).clamp(0.0, 1.0))
-                        .label(label)
-                        .gauge_style(Style::default().fg(if value >= 90.0 {
-                            Color::Yellow
-                        } else {
-                            Color::Green
-                        })),
+                    Paragraph::new(meter(label, value, rows[index].width)),
                     rows[index],
                 );
             }
@@ -158,14 +279,29 @@ impl App {
                 human(read),
                 human(write)
             )));
-            lines.push(heading("TEMPERATURE"));
+            lines.push(heading("TEMPERATURE · h toggles explanations"));
+            let note_width = content.width.saturating_sub(2);
+            if !self.hide_notes {
+                note(&mut lines, "Degrees Celsius, hottest first. These are separate sensors, not whole-machine temperatures or a health verdict; limits depend on the component.", note_width);
+                note(
+                    &mut lines,
+                    explain::temperature_platform(std::env::consts::OS),
+                    note_width,
+                );
+            }
             if s.temperatures.is_empty() {
                 lines.push(text(&s.temperature_note));
             }
             for t in &s.temperatures {
                 lines.push(text(format!("{:5.1}°C  {}", t.celsius, t.name)));
+                if !self.hide_notes {
+                    note(&mut lines, explain::temperature(&t.name), note_width);
+                }
             }
             lines.push(heading("NETWORK · interfaces with IP addresses"));
+            if !self.hide_notes {
+                network_notes(&mut lines, note_width);
+            }
             for n in &s.network {
                 lines.push(text(format!(
                     "{:<12} ↓ {}/s  ↑ {}/s",
@@ -173,6 +309,13 @@ impl App {
                     human(n.received),
                     human(n.sent)
                 )));
+                if !self.hide_notes {
+                    note(
+                        &mut lines,
+                        explain::network(&n.name, std::env::consts::OS),
+                        note_width,
+                    );
+                }
             }
             lines.push(heading(format!(
                 "CONTAINERS · {} running · view 3 for details",
@@ -196,24 +339,80 @@ impl App {
         } else {
             match self.page {
                 1 => {
+                    let total = processes.len();
+                    let query = self.search.to_lowercase();
+                    processes.retain(|p| p.name.to_lowercase().contains(&query));
                     lines.push(heading(format!(
-                        "PROCESSES · {scope} · {} · sorted by {}",
+                        "PROCESSES · {scope} · {}/{} · sorted by {}",
                         processes.len(),
+                        total,
                         if self.memory_sort { "RAM" } else { "CPU" }
                     )));
-                    lines.push(heading(
-                        "    PID    CPU%        RAM  USER             NAME / STATUS",
-                    ));
-                    for p in processes {
+                    if !self.search.is_empty() || self.searching {
                         lines.push(text(format!(
-                            "{:7} {:7.1} {:>10}  {:16} {} [{}]",
+                            "Name filter: {} · Enter applies · / edits · Esc clears",
+                            self.search
+                        )));
+                    }
+                    note(&mut lines, "Select with arrows, x to review/stop. Only stop recognized apps you no longer need. High usage does not mean unnecessary. Save work first.", body.width.saturating_sub(2));
+                    if !self.message.is_empty() {
+                        note(&mut lines, &self.message, body.width.saturating_sub(2));
+                    }
+                    lines.push(heading(
+                        "      PID    CPU%        RAM  USER             NAME / STATUS",
+                    ));
+                    let index = self
+                        .selected
+                        .as_ref()
+                        .and_then(|selected| {
+                            processes.iter().position(|p| {
+                                p.pid == selected.pid && p.start_time == selected.start_time
+                            })
+                        })
+                        .or_else(|| {
+                            processes
+                                .iter()
+                                .position(|p| !self.stop_requests.contains(&(p.pid, p.start_time)))
+                        });
+                    let index = index
+                        .or_else(|| {
+                            (self.selection_delta != 0 && !processes.is_empty()).then_some(0)
+                        })
+                        .map(|index| {
+                            index
+                                .saturating_add_signed(self.selection_delta)
+                                .min(processes.len().saturating_sub(1))
+                        });
+                    self.selection_delta = 0;
+                    self.selected = index.and_then(|index| processes.get(index)).cloned();
+                    if !processes.is_empty() && index.is_none() {
+                        lines.push(text("Stop already requested for all matches; waiting for exit. ↑↓ selects again."));
+                    }
+                    if processes.is_empty() {
+                        lines.push(text(
+                            "No matching processes. Press / to edit or Esc to clear.",
+                        ));
+                    }
+                    for (i, p) in processes.into_iter().enumerate() {
+                        let mut row = text(format!(
+                            "{} {:7} {:7.1} {:>10}  {:16} {} [{}]",
+                            if Some(i) == index { "›" } else { " " },
                             p.pid,
                             p.cpu,
                             human(p.memory as f64),
                             p.user.chars().take(16).collect::<String>(),
                             p.name,
-                            p.status
-                        )));
+                            if self.stop_requests.contains(&(p.pid, p.start_time)) {
+                                format!("{} · stop requested", p.status)
+                            } else {
+                                p.status
+                            }
+                        ));
+                        if Some(i) == index {
+                            selected_row = Some(lines.len());
+                            row = row.style(Style::default().fg(Color::Cyan).bold());
+                        }
+                        lines.push(row);
                     }
                 }
                 2 => {
@@ -243,6 +442,10 @@ impl App {
                     lines.push(heading(
                         "NETWORK · local traffic, not an internet connectivity test",
                     ));
+                    let note_width = body.width.saturating_sub(2);
+                    if !self.hide_notes {
+                        network_notes(&mut lines, note_width);
+                    }
                     for n in &s.network {
                         lines.push(text(format!(
                             "{}  ↓ {}/s  ↑ {}/s",
@@ -256,6 +459,13 @@ impl App {
                             human(n.total_sent as f64)
                         )));
                         lines.push(text(format!("  {}", n.addresses.join(", "))));
+                        if !self.hide_notes {
+                            note(
+                                &mut lines,
+                                explain::network(&n.name, std::env::consts::OS),
+                                note_width,
+                            );
+                        }
                         lines.push(text(""));
                     }
                 }
@@ -266,6 +476,13 @@ impl App {
             .borders(Borders::ALL)
             .border_style(Style::default().fg(Color::DarkGray));
         let visible = content.height.saturating_sub(2) as usize;
+        if let Some(row) = selected_row {
+            if row < self.offset {
+                self.offset = row;
+            } else if row >= self.offset + visible {
+                self.offset = row.saturating_sub(visible.saturating_sub(1));
+            }
+        }
         self.offset = self.offset.min(lines.len().saturating_sub(visible));
         // Slice rather than u16 scroll coordinates, allowing large process lists.
         frame.render_widget(
@@ -280,9 +497,327 @@ mod tests {
     use super::*;
     use ratatui::{backend::TestBackend, Terminal};
     #[test]
+    fn process_selection_follows_identity_and_review_keeps_target() {
+        fn process(pid: u32, cpu: f32) -> crate::metrics::Process {
+            crate::metrics::Process {
+                pid,
+                start_time: 1,
+                cpu,
+                memory: 1024,
+                user: "test".into(),
+                name: format!("app-{pid}"),
+                status: "Running".into(),
+                read: 0.0,
+                write: 0.0,
+            }
+        }
+        let mut snapshot = Snapshot {
+            timestamp: 1,
+            processes: vec![process(10, 20.0), process(20, 10.0)],
+            ..Default::default()
+        };
+        let mut app = App {
+            page: 1,
+            ..Default::default()
+        };
+        let mut terminal = Terminal::new(TestBackend::new(60, 16)).unwrap();
+        terminal.draw(|f| app.render(f, &snapshot, "test")).unwrap();
+        assert_eq!(app.selected.as_ref().unwrap().pid, 10);
+        app.selection_delta = 1;
+        terminal.draw(|f| app.render(f, &snapshot, "test")).unwrap();
+        assert_eq!(app.selected.as_ref().unwrap().pid, 20);
+        snapshot.processes[1].cpu = 100.0;
+        terminal.draw(|f| app.render(f, &snapshot, "test")).unwrap();
+        assert_eq!(app.selected.as_ref().unwrap().pid, 20);
+        app.review = Some(crate::control::Review {
+            target: app.selected.clone().unwrap(),
+            details: "App/process: app-20\n[y] Confirm stop    [n / Esc] Cancel".into(),
+        });
+        snapshot.processes.clear();
+        terminal.draw(|f| app.render(f, &snapshot, "test")).unwrap();
+        assert_eq!(app.review.as_ref().unwrap().target.pid, 20);
+        let buffer = terminal.backend().buffer();
+        let rendered: String = buffer.content.iter().map(|c| c.symbol()).collect();
+        assert!(rendered.contains("app-20"));
+        assert!(rendered.contains("[y] Confirm stop"));
+    }
+    #[test]
+    fn name_search_filters_and_clears_selection_when_empty() {
+        let snapshot = Snapshot {
+            timestamp: 1,
+            processes: ["Firefox", "firefox-web", "node"]
+                .into_iter()
+                .enumerate()
+                .map(|(i, name)| crate::metrics::Process {
+                    pid: i as u32 + 10,
+                    start_time: 1,
+                    cpu: 0.0,
+                    memory: 0,
+                    user: "test".into(),
+                    name: name.into(),
+                    status: "Running".into(),
+                    read: 0.0,
+                    write: 0.0,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut app = App {
+            page: 1,
+            ..Default::default()
+        };
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        app.set_search("FIRE".into());
+        terminal.draw(|f| app.render(f, &snapshot, "test")).unwrap();
+        assert_eq!(app.selected.as_ref().unwrap().name, "Firefox");
+        app.selection_delta = 1;
+        terminal.draw(|f| app.render(f, &snapshot, "test")).unwrap();
+        assert_eq!(app.selected.as_ref().unwrap().name, "firefox-web");
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("2/3"));
+        assert!(!rendered.contains("node"));
+        app.set_search("no-such-app".into());
+        terminal.draw(|f| app.render(f, &snapshot, "test")).unwrap();
+        assert!(app.selected.is_none());
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("No matching processes"));
+        app.set_search(String::new());
+        terminal.draw(|f| app.render(f, &snapshot, "test")).unwrap();
+        assert!(app.selected.is_some());
+    }
+
+    #[test]
+    fn consecutive_stops_select_remaining_matches_before_sampler_refresh() {
+        let mut snapshot = Snapshot {
+            timestamp: 1,
+            processes: (10..13)
+                .map(|pid| crate::metrics::Process {
+                    pid,
+                    start_time: 1,
+                    cpu: 0.0,
+                    memory: 0,
+                    user: "test".into(),
+                    name: "test-app".into(),
+                    status: "Running".into(),
+                    read: 0.0,
+                    write: 0.0,
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut app = App {
+            page: 1,
+            ..Default::default()
+        };
+        app.set_search("test-app".into());
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| app.render(f, &snapshot, "test")).unwrap();
+        for expected_pid in 10..13 {
+            let target = app.selected.clone().unwrap();
+            assert_eq!(target.pid, expected_pid);
+            app.record_stop_request(&target);
+            // Deliberately render the old snapshot: sampler has not caught up yet.
+            terminal.draw(|f| app.render(f, &snapshot, "test")).unwrap();
+        }
+        assert!(app.selected.is_none());
+        assert_eq!(app.stop_requests.len(), 3);
+        // Pending rows remain visible: a sent signal is not proof of exit.
+        let rendered: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(rendered.contains("stop requested"));
+        assert!(rendered.contains("waiting for exit"));
+        snapshot.processes.clear();
+        terminal.draw(|f| app.render(f, &snapshot, "test")).unwrap();
+        assert!(app.stop_requests.is_empty());
+        // A new process reusing a PID must not inherit its old request marker.
+        let new_process = crate::metrics::Process {
+            pid: 10,
+            start_time: 2,
+            cpu: 0.0,
+            memory: 0,
+            user: "test".into(),
+            name: "test-app".into(),
+            status: "Running".into(),
+            read: 0.0,
+            write: 0.0,
+        };
+        snapshot.processes.push(new_process);
+        terminal.draw(|f| app.render(f, &snapshot, "test")).unwrap();
+        assert_eq!(app.selected.as_ref().unwrap().start_time, 2);
+    }
+
+    #[test]
+    fn search_input_treats_action_keys_as_text() {
+        use crossterm::event::KeyCode;
+        let mut app = App {
+            searching: true,
+            ..Default::default()
+        };
+        for c in "xyq/é".chars() {
+            app.edit_search(KeyCode::Char(c));
+        }
+        assert_eq!(app.search, "xyq/é");
+        assert!(app.review.is_none());
+        app.edit_search(KeyCode::Backspace);
+        assert_eq!(app.search, "xyq/");
+        app.edit_search(KeyCode::Enter);
+        assert!(!app.searching);
+        assert_eq!(app.search, "xyq/");
+        app.searching = true;
+        app.edit_search(KeyCode::Esc);
+        assert!(!app.searching);
+        assert!(app.search.is_empty());
+    }
+
+    #[test]
     fn units() {
         assert_eq!(human(1024.0), "1.0KiB");
     }
+    #[test]
+    fn meters_show_full_track_and_distinct_usage() {
+        for width in [60, 100, 180] {
+            let track_width = (width - 40) as usize;
+            for (value, expected) in [
+                (-10.0, 0),
+                (0.0, 0),
+                (25.0, track_width / 4),
+                (100.0, track_width),
+                (110.0, track_width),
+            ] {
+                let line = meter("RAM 25.0% · 1.0GiB / 4.0GiB".into(), value, width);
+                assert_eq!(line.spans[1].content.chars().count(), expected);
+                assert_eq!(
+                    line.spans[2].content.chars().count(),
+                    track_width - expected
+                );
+                assert_eq!(
+                    line.spans[1].style.fg,
+                    Some(if value >= 90.0 {
+                        Color::Yellow
+                    } else {
+                        Color::Green
+                    })
+                );
+                assert_eq!(line.spans[2].style.fg, Some(Color::DarkGray));
+                assert!(line.to_string().ends_with("] RAM 25.0% · 1.0GiB / 4.0GiB"));
+                assert!(line.width() <= width as usize);
+            }
+        }
+    }
+    #[test]
+    fn overview_shows_memory_percentages_before_sizes() {
+        let snapshot = Snapshot {
+            timestamp: 1,
+            memory_used: 1024,
+            memory_total: 4096,
+            swap_used: 512,
+            swap_total: 1024,
+            ..Default::default()
+        };
+        let mut terminal = Terminal::new(TestBackend::new(60, 16)).unwrap();
+        terminal
+            .draw(|f| App::default().render(f, &snapshot, "test user"))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        for (y, label) in [
+            (4, "RAM 25.0% · 1.0KiB / 4.0KiB"),
+            (5, "Swap 50.0% · 512.0B / 1.0KiB"),
+        ] {
+            let row: String = (0..60).map(|x| buffer[(x, y)].symbol()).collect();
+            assert!(row.contains(label), "{row}");
+            assert!(row.starts_with("["));
+            assert!(row.contains('█') && row.contains('░'));
+        }
+    }
+    #[test]
+    fn explanatory_notes_can_be_hidden() {
+        let snapshot = Snapshot {
+            timestamp: 1,
+            temperatures: vec![crate::metrics::Temperature {
+                name: "Core 0".into(),
+                celsius: 57.0,
+            }],
+            network: vec![crate::metrics::Network {
+                name: "tailscale0".into(),
+                received: 1024.0,
+                sent: 2048.0,
+                total_received: 1024,
+                total_sent: 2048,
+                addresses: vec!["100.64.0.1".into()],
+            }],
+            ..Default::default()
+        };
+        for page in [0, 3] {
+            for hide_notes in [false, true] {
+                let mut terminal = Terminal::new(TestBackend::new(100, 60)).unwrap();
+                let mut app = App {
+                    page,
+                    hide_notes,
+                    ..Default::default()
+                };
+                terminal
+                    .draw(|f| app.render(f, &snapshot, "test user"))
+                    .unwrap();
+                let rendered: String = terminal
+                    .backend()
+                    .buffer()
+                    .content()
+                    .iter()
+                    .map(|c| c.symbol())
+                    .collect();
+                assert_eq!(rendered.contains("Tailscale VPN"), !hide_notes);
+                assert_eq!(rendered.contains("not connection speed"), !hide_notes);
+                assert!(rendered.contains("tailscale0"));
+                if page == 0 {
+                    assert_eq!(rendered.contains("CPU sensor"), !hide_notes);
+                    assert!(rendered.contains("57.0°C"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn notes_wrap_at_minimum_terminal_width() {
+        let mut lines = Vec::new();
+        network_notes(&mut lines, 58);
+        assert!(lines.len() > 3);
+        assert!(lines.iter().all(|line| line.width() <= 58));
+        let mut terminal = Terminal::new(TestBackend::new(60, 16)).unwrap();
+        let snapshot = Snapshot {
+            timestamp: 1,
+            ..Default::default()
+        };
+        for hide_notes in [false, true] {
+            let mut app = App {
+                page: 3,
+                hide_notes,
+                offset: usize::MAX,
+                ..Default::default()
+            };
+            terminal
+                .draw(|f| app.render(f, &snapshot, "test user"))
+                .unwrap();
+            assert!(app.offset < usize::MAX);
+        }
+    }
+
     #[test]
     fn renders_views_and_sizes() {
         let snapshot = crate::metrics::Collector::new(false).collect(Default::default());

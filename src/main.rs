@@ -1,3 +1,5 @@
+mod control;
+mod explain;
 mod metrics;
 mod ui;
 
@@ -35,7 +37,7 @@ struct Args {
     json: bool,
 }
 
-fn run_ui(shared: Arc<Mutex<Snapshot>>, scope: &str) -> Result<()> {
+fn run_ui(shared: Arc<Mutex<Snapshot>>, scope: &str, sampler: &thread::Thread) -> Result<()> {
     // Ratatui installs a panic hook which restores the terminal before reporting.
     let mut terminal = ratatui::init();
     let result = (|| -> Result<()> {
@@ -50,7 +52,85 @@ fn run_ui(shared: Arc<Mutex<Snapshot>>, scope: &str) -> Result<()> {
                 if key.kind == KeyEventKind::Release {
                     continue;
                 }
+                if app.review.is_some() {
+                    match key.code {
+                        KeyCode::Char('y') if key.kind == KeyEventKind::Press => {
+                            let review = app.review.take().unwrap();
+                            app.message = match control::stop(&review.target) {
+                                Ok(message) => {
+                                    app.record_stop_request(&review.target);
+                                    sampler.unpark();
+                                    message
+                                }
+                                Err(error) => format!("Not stopped: {error}"),
+                            };
+                        }
+                        KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => {
+                            app.review = None;
+                            app.message = "Stop cancelled; no signal sent.".into();
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            app.review_scroll = app.review_scroll.saturating_add(1)
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            app.review_scroll = app.review_scroll.saturating_sub(1)
+                        }
+                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            break
+                        }
+                        _ => {}
+                    }
+                    continue;
+                }
+                if app.searching {
+                    if key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        break;
+                    }
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    {
+                        app.edit_search(key.code);
+                    }
+                    continue;
+                }
                 match key.code {
+                    KeyCode::Char('/') if app.page == 1 => app.searching = true,
+                    KeyCode::Esc if app.page == 1 && !app.search.is_empty() => {
+                        app.set_search(String::new())
+                    }
+                    KeyCode::Char('x') if app.page == 1 && key.kind == KeyEventKind::Press => {
+                        if app.paused.is_some() {
+                            app.message =
+                                "Resume live updates (Space) before stopping a process.".into();
+                        } else if let Some(target) = app.selected.clone() {
+                            match control::review(target) {
+                                Ok(review) => {
+                                    app.review = Some(review);
+                                    app.review_scroll = 0;
+                                }
+                                Err(error) => app.message = format!("Not stopped: {error}"),
+                            }
+                        } else {
+                            app.message = "No process selected. Use arrows to select; a stop may already be pending.".into();
+                        }
+                    }
+                    KeyCode::Down | KeyCode::Char('j') if app.page == 1 => app.selection_delta = 1,
+                    KeyCode::Up | KeyCode::Char('k') if app.page == 1 => app.selection_delta = -1,
+                    KeyCode::PageDown if app.page == 1 => {
+                        app.selection_delta =
+                            terminal.size()?.height.saturating_sub(10).max(1) as isize
+                    }
+                    KeyCode::PageUp if app.page == 1 => {
+                        app.selection_delta =
+                            -(terminal.size()?.height.saturating_sub(10).max(1) as isize)
+                    }
+                    KeyCode::Home if app.page == 1 => {
+                        app.selected = None;
+                        app.offset = 0;
+                    }
                     KeyCode::Char('q') | KeyCode::Esc => break,
                     KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
                     KeyCode::Char(c @ '1'..='4') => {
@@ -74,6 +154,10 @@ fn run_ui(shared: Arc<Mutex<Snapshot>>, scope: &str) -> Result<()> {
                         )
                     }
                     KeyCode::Home => app.offset = 0,
+                    KeyCode::Char('h') => {
+                        app.hide_notes = !app.hide_notes;
+                        app.offset = 0;
+                    }
                     KeyCode::Char('c') => app.memory_sort = false,
                     KeyCode::Char('m') => app.memory_sort = true,
                     KeyCode::Char(' ') => {
@@ -145,7 +229,7 @@ fn main() -> Result<()> {
     } else {
         "current user"
     };
-    let result = run_ui(shared, scope);
+    let result = run_ui(shared, scope, sampler.thread());
     stop.store(true, Ordering::Relaxed);
     sampler.thread().unpark();
     container_thread.thread().unpark();

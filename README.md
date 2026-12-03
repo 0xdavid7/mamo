@@ -55,14 +55,32 @@ Build on each target OS; a Linux executable does not run on macOS. Once built, t
 3. **Containers:** running Docker and Podman containers, image, name, ID and status. Engine errors are shown rather than mistaken for an empty list. Checks run independently of sampling and rendering, every five seconds, with a two-second timeout per engine.
 4. **Network:** interfaces with assigned IP addresses (excluding loopback), receive/transmit rates, cumulative counters and IP addresses. This is local traffic, not an internet connectivity test.
 
+Temperature and network explanations are **shown by default**. Press **`h`** to switch to a compact display or show them again. Notes wrap to fit the terminal and scroll with their readings. Original sensor/interface names remain visible; explanations are conservative label-based hints, not device discovery or a health diagnosis. JSON output is unchanged.
+
+### Linux vs macOS notes
+
+| Reading | Linux | macOS |
+| --- | --- | --- |
+| Physical adapters | `wl*` usually means Wi-Fi; `en*`/`eth*` usually Ethernet | `en*` can mean Wi-Fi **or** Ethernet; `en0` alone does not establish which |
+| VPN/tunnels | `tailscale0` is Tailscale; `tun*`/`tap*` may belong to other apps | `utun*` may belong to a VPN or system service; it is not necessarily Tailscale |
+| Container networks | `docker0` and `br-*` often appear on the host | Docker Desktop/Podman networks usually live inside a Linux VM and may not appear on the host |
+| Temperatures | Exposed kernel/firmware sensors, often including CPU, chipset and vendor-specific labels | Availability and names depend on the Mac and OS; Apple Silicon may expose no supported readings |
+
+Rates describe actual interface traffic, not maximum connection speed. VPN traffic can also be counted on the physical adapter, so do not sum the two. `0 B/s` means idle during this sample, not that containers are stopped. Generic temperature names such as `Sensor 1`, `Composite`, and numbered Dell sensors do not conclusively identify a physical component.
+
 ## Keys
 
 | Key | Action |
 | --- | --- |
 | `1`–`4`, `Tab` | Select/cycle views |
-| `↑` / `↓`, `k` / `j` | Scroll current view |
+| `↑` / `↓`, `k` / `j` | Select a process in view 2; scroll other views |
 | `Page Up` / `Page Down`, `Home` | Scroll a page / return to top |
 | `c` / `m` | Sort processes by CPU / RAM |
+| `/` | In view 2, search by process name (case-insensitive substring) |
+| `Enter` / `Esc` | While searching, apply / clear the filter; Esc also clears an applied filter |
+| `x` | In view 2, review the selected process before requesting a stop |
+| `y` / `n`, `Esc` | In the stop review, confirm / cancel (`↑↓` scrolls the review) |
+| `h` | Hide/show temperature and network explanations |
 | `Space` | Pause/resume the displayed snapshot |
 | `q`, `Esc`, `Ctrl-C` | Quit |
 
@@ -91,7 +109,17 @@ The first sample is primed before publication so CPU rates have a baseline. JSON
 - **Network** includes virtual interfaces with IPs. A bridge and its members may represent the same traffic; do not sum them as unique traffic. Counters are OS interface totals; rates use the elapsed collection interval.
 - **Containers** require their CLI and access to the engine. On macOS this usually means Docker Desktop or a running Podman machine. Current CLI contexts are respected, including remote contexts. Both engines pointing to the same daemon can show duplicate containers. Nothing is started or reconfigured automatically. CLI output is capped at 256 KiB when read.
 
-The app only observes: it never kills processes, manages containers, changes permissions, or adjusts power settings.
+### Stopping a process
+
+Open **view 2**, optionally press **`/`**, type part of a process name (for example `firefox`), and press **Enter**. Search is a case-insensitive substring match on the process name, not its full command line. Backspace edits the search; **Esc** clears it. The count shows matching/total processes. While typing, shortcut letters such as `x` are search text, not actions.
+
+Select a matching process with **↑/↓**, and press **`x`**. Only the selected process is targeted, never every search match; stopping a process does not uninstall the app. Review its name, PID, owner, parent and command, then press **`y`** to request a graceful stop (SIGTERM), or **`n` / `Esc`** to cancel. The review target stays fixed while you decide, even if CPU sorting changes. After a successful request, mamo selects another matching process that has not already received a request and wakes the sampler to refresh the list. Pending processes stay visible with a `stop requested` marker until they exit; this marker does not mean termination succeeded. If every match has a pending request, use arrows to select one again for review. Resume live updates before stopping a process from a paused view.
+
+Only processes owned by your current user can be stopped, even with `--all-users`. Mamo, its parent chain, and PID 1 are protected. Ownership and process identity are checked again after confirmation; these checks reduce stale-PID mistakes but are not an absolute guarantee against OS-level PID reuse races. There is no force-kill, privilege escalation, automatic stopping, or uninstall action. A successful request does not guarantee the process has exited: apps can ignore SIGTERM, and supervised services can restart.
+
+**How to decide:** save your work and prefer the app's normal Quit action. Stop only apps you recognize and are no longer using. High CPU/RAM alone does not mean an app is unnecessary. Shared runtimes such as `node` or `python` may support active servers, editors or agents; inspect their command and parent. Desktop/session, network, audio and security services should generally be left running. Mamo shows conservative name-based warnings, not a reliable safe/unsafe verdict. Stopping one process is not necessarily the same as closing every process belonging to an app.
+
+Outside an explicitly confirmed process-stop request, mamo only observes: it does not manage containers, change permissions, or adjust power settings.
 
 ## CI and automatic releases
 
@@ -99,20 +127,51 @@ The app only observes: it never kills processes, manages containers, changes per
 - `.github/workflows/release.yml` builds and tests four native targets: Linux x86-64/ARM64 (musl) and macOS Intel/Apple Silicon. Only after all builds succeed does it publish a GitHub release with archives and `SHA256SUMS`.
 - Release tags must match the version in `Cargo.toml`. No PAT or external deployment service is required; publication uses the workflow's narrowly scoped GitHub token.
 
-To release an updated version:
+### Release with one command
+
+From the repository, commit your finished changes on `main`, then run:
 
 ```sh
-# Update Cargo.toml's version, then regenerate Cargo.lock:
-cargo check
-# Commit the version change and push main before tagging.
-git add Cargo.toml Cargo.lock
-git commit -m "Release v0.3.0"
-git push origin main
-git tag v0.3.0
-git push origin v0.3.0
+./scripts/release.sh patch
 ```
 
-Use a new version/tag for every release. The installer selects the latest published GitHub release; it does not install unbuilt commits from `main`.
+For example, `patch` changes `0.2.2` to `0.2.3`. Other choices:
+
+```sh
+./scripts/release.sh minor            # 0.2.2 -> 0.3.0: new features
+./scripts/release.sh major            # 0.2.2 -> 1.0.0: breaking changes
+./scripts/release.sh 0.3.1            # an explicit, strictly newer stable version
+./scripts/release.sh patch --dry-run  # preview without checks, version edits or publishing
+./scripts/release.sh patch --yes      # skip confirmation; safety checks still apply
+```
+
+The script works when invoked from fish as well as other shells: its shebang selects Bash. Requirements are Git, Rust with `rustfmt` and `clippy`, `jq` (Linux package manager or `brew install jq`), and push access to `origin`. It detects Cargo in `~/.cargo/bin` if needed. GitHub CLI (`gh`) is optional.
+
+**What it does:**
+
+1. Requires a clean working tree on `main`, including no untracked files. It never automatically commits your application changes.
+2. Fetches `origin/main` and tags; rejects a behind/diverged branch, reused tags, invalid versions, and version downgrades. A dry run fetches refs but does not edit versions or create/push commits or tags.
+3. Shows the plan and asks you to type the exact version tag to confirm (unless `--yes`).
+4. Runs formatting, Clippy, Rust tests, the release build, offline installer tests and release-script integration tests.
+5. Updates the package version in `Cargo.toml`, then uses `cargo check --offline` to refresh `Cargo.lock` without upgrading dependency versions.
+6. Commits the two version files, creates an annotated tag, and **atomically pushes both `main` and the tag**. If the remote rejects either ref, neither is updated.
+7. Prints the GitHub Actions and release URLs. The workflow then builds/tests all four platforms and publishes the binaries and checksums.
+
+For example, before your first use of the script, review and commit the script itself and any finished app changes:
+
+```sh
+git status
+# Review the diff, then stage only files you intend to release.
+git add <reviewed-files>
+git commit -m "Prepare next release"
+./scripts/release.sh patch
+```
+
+A successful push is **not** proof that the release has finished. Check the [Release workflow](https://github.com/0xdavid7/mamo/actions/workflows/release.yml), or run `gh run list --workflow Release`. If a build fails, inspect its logs before publishing another version. Existing published tags are never replaced by the script.
+
+If a local step fails, the script reports the stage and leaves the state for inspection rather than resetting your files. In particular, a failed push leaves a local release commit/tag and prints the exact atomic push command to retry after fixing the problem; do not blindly rerun the version bump. A remote that does not support atomic pushes is rejected instead of falling back to a partial push.
+
+The installer selects the latest published GitHub release; it does not install unbuilt commits from `main`. Once the release is published, users can rerun the one-command installer to upgrade.
 
 ## Development
 
@@ -122,6 +181,9 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 cargo build --release
 sh tests/install.sh
+bash tests/release.sh
 ```
+
+Release-script tests use disposable local Git repositories and a mocked Cargo executable; they never push to GitHub. They cover version bumps, clean-tree/branch/tag guards, dry runs, stale branches, successful atomic pushes, failed checks and rejected-push recovery.
 
 Tests cover percentages, process filtering, terminal-control sanitization, command parsing/timeouts, live system collection, and all views at several terminal sizes. Linux is tested locally. `cargo check --target aarch64-apple-darwin` also passes, but macOS still needs a native build and runtime verification on actual Mac hardware.
