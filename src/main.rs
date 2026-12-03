@@ -1,0 +1,159 @@
+mod metrics;
+mod ui;
+
+use anyhow::{bail, Context, Result};
+use clap::Parser;
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use metrics::{Collector, Containers, Snapshot};
+use std::{
+    io::{self, IsTerminal},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Parser)]
+#[command(
+    version,
+    about = "Native Linux/macOS system dashboard. No root required."
+)]
+struct Args {
+    /// Sampling interval in seconds (minimum 0.2)
+    #[arg(long, default_value_t = 1.0)]
+    interval: f64,
+    /// Include all regular user accounts, excluding conventional system UIDs
+    #[arg(long)]
+    all_users: bool,
+    /// Do not invoke Docker or Podman
+    #[arg(long)]
+    no_containers: bool,
+    /// Print one JSON snapshot and exit
+    #[arg(long)]
+    json: bool,
+}
+
+fn run_ui(shared: Arc<Mutex<Snapshot>>, scope: &str) -> Result<()> {
+    // Ratatui installs a panic hook which restores the terminal before reporting.
+    let mut terminal = ratatui::init();
+    let result = (|| -> Result<()> {
+        let mut app = ui::App::default();
+        loop {
+            let snapshot = shared.lock().unwrap().clone();
+            terminal.draw(|f| app.render(f, &snapshot, scope))?;
+            if !event::poll(Duration::from_millis(100))? {
+                continue;
+            }
+            if let Event::Key(key) = event::read()? {
+                if key.kind == KeyEventKind::Release {
+                    continue;
+                }
+                match key.code {
+                    KeyCode::Char('q') | KeyCode::Esc => break,
+                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
+                    KeyCode::Char(c @ '1'..='4') => {
+                        app.page = c as usize - '1' as usize;
+                        app.offset = 0;
+                    }
+                    KeyCode::Tab => {
+                        app.page = (app.page + 1) % 4;
+                        app.offset = 0;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => app.offset = app.offset.saturating_add(1),
+                    KeyCode::Up | KeyCode::Char('k') => app.offset = app.offset.saturating_sub(1),
+                    KeyCode::PageDown => {
+                        app.offset = app.offset.saturating_add(
+                            terminal.size()?.height.saturating_sub(10).max(1) as usize,
+                        )
+                    }
+                    KeyCode::PageUp => {
+                        app.offset = app.offset.saturating_sub(
+                            terminal.size()?.height.saturating_sub(10).max(1) as usize,
+                        )
+                    }
+                    KeyCode::Home => app.offset = 0,
+                    KeyCode::Char('c') => app.memory_sort = false,
+                    KeyCode::Char('m') => app.memory_sort = true,
+                    KeyCode::Char(' ') => {
+                        app.paused = if app.paused.is_some() {
+                            None
+                        } else {
+                            Some(snapshot)
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    })();
+    ratatui::restore();
+    result
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    if !args.interval.is_finite() || !(0.2..=3600.0).contains(&args.interval) {
+        bail!("--interval must be a finite number between 0.2 and 3600 seconds");
+    }
+    if !args.json && (!io::stdin().is_terminal() || !io::stdout().is_terminal()) {
+        bail!("a terminal is required; use --json for non-interactive output");
+    }
+    let interval = Duration::from_secs_f64(args.interval);
+    if args.json {
+        let mut collector = Collector::new(args.all_users);
+        collector.collect(Containers::default());
+        thread::sleep(interval);
+        let mut snapshot = collector.collect(Containers::default());
+        snapshot.containers = if args.no_containers {
+            Containers {
+                note: "Disabled".into(),
+                ..Default::default()
+            }
+        } else {
+            metrics::check_containers()
+        };
+        println!("{}", serde_json::to_string_pretty(&snapshot)?);
+        return Ok(());
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let (containers, container_thread) =
+        metrics::container_worker(!args.no_containers, stop.clone());
+    let shared = Arc::new(Mutex::new(Snapshot::default()));
+    let output = shared.clone();
+    let stopping = stop.clone();
+    let sampler = thread::spawn(move || {
+        let mut collector = Collector::new(args.all_users);
+        // Prime CPU and process counters before publishing a sample.
+        collector.collect(Containers::default());
+        thread::park_timeout(interval);
+        while !stopping.load(Ordering::Relaxed) {
+            let started = Instant::now();
+            let snapshot = collector.collect(containers.lock().unwrap().clone());
+            *output.lock().unwrap() = snapshot;
+            thread::park_timeout(
+                interval
+                    .saturating_sub(started.elapsed())
+                    .max(Duration::from_millis(20)),
+            );
+        }
+    });
+    let scope = if args.all_users {
+        "all regular users"
+    } else {
+        "current user"
+    };
+    let result = run_ui(shared, scope);
+    stop.store(true, Ordering::Relaxed);
+    sampler.thread().unpark();
+    container_thread.thread().unpark();
+    sampler
+        .join()
+        .map_err(|_| anyhow::anyhow!("metrics worker panicked"))?;
+    container_thread
+        .join()
+        .map_err(|_| anyhow::anyhow!("container worker panicked"))?;
+    result.context("terminal UI failed")
+}
