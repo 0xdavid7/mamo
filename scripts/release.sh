@@ -35,7 +35,8 @@ for arg in "$@"; do
 done
 [[ -n "$bump" ]] || { usage >&2; exit 1; }
 
-root=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+# Git canonicalizes symlinks (notably /var -> /private/var on macOS).
+root=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 cd "$root"
 # Rust may be installed even when a noninteractive shell lacks its PATH entry.
 if ! command -v cargo >/dev/null 2>&1 && [[ -x "$HOME/.cargo/bin/cargo" ]]; then

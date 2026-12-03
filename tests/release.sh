@@ -2,9 +2,17 @@
 # Offline integration tests: real disposable Git repositories, mocked Cargo.
 # Never accesses GitHub or the project's actual origin/branches/tags.
 set -euo pipefail
-root=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+root=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+cleanup() {
+    status=$?
+    if [[ $status -ne 0 && -f "$tmp/output" ]]; then
+        printf '\nRelease test failed. Last captured command output:\n' >&2
+        cat "$tmp/output" >&2
+    fi
+    rm -rf "$tmp"
+}
+trap cleanup EXIT
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 mkdir -p "$tmp/bin"
 cat > "$tmp/bin/cargo" <<'MOCK'
@@ -53,6 +61,9 @@ expect_failure() {
 
 make_repo success
 start=$(git rev-parse HEAD)
+# macOS commonly places temporary directories behind symlinks.
+ln -s "$repo" "$tmp/linked-checkout"
+(cd "$tmp/linked-checkout" && bash scripts/release.sh patch --dry-run) > "$tmp/output" 2>&1
 for entry in 'patch 0.2.3' 'minor 0.3.0' 'major 1.0.0' 'v2.1.3 2.1.3'; do
     read -r argument expected <<< "$entry"
     bash scripts/release.sh "$argument" --dry-run > "$tmp/output" 2>&1
