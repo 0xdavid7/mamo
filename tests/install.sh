@@ -36,7 +36,12 @@ while [ "$#" -gt 0 ]; do
     esac
 done
 case "$url" in
-    */releases/latest) printf 'https://github.com/test/repo/releases/tag/v9.8.7' ;;
+    */releases/latest)
+        if [ "${TEST_NO_RELEASE:-0}" = 1 ]; then
+            printf 'https://github.com/test/repo/releases'
+        else
+            printf 'https://github.com/test/repo/releases/tag/v9.8.7'
+        fi ;;
     */releases/download/v9.8.7/*)
         asset=${url##*/}
         if [ "$asset" = SHA256SUMS ] && [ "${TEST_CORRUPT:-0}" = 1 ]; then
@@ -64,7 +69,11 @@ grep -q 'Checksum mismatch' "$tmp/log"
 if TEST_OS=Windows sh "$root/install.sh" > "$tmp/log" 2>&1; then
     printf 'Unsupported OS was incorrectly accepted\n' >&2; exit 1
 fi
+if TEST_NO_RELEASE=1 sh "$root/install.sh" > "$tmp/log" 2>&1; then
+    printf 'Missing release was incorrectly accepted\n' >&2; exit 1
+fi
+grep -q 'No published release is available' "$tmp/log"
 if VERSION=../../bad sh "$root/install.sh" > "$tmp/log" 2>&1; then
     printf 'Invalid version was incorrectly accepted\n' >&2; exit 1
 fi
-printf 'Installer tests passed (four targets, latest/pinned versions, spaces, checksum rejection, OS/version validation).\n'
+printf 'Installer tests passed (four targets, latest/pinned versions, spaces, checksum rejection, missing release, OS/version validation).\n'

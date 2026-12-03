@@ -28,8 +28,12 @@ esac
 
 fetch() { curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 3 --connect-timeout 15 --max-time 180 "$@"; }
 if [ "$VERSION" = latest ]; then
-    resolved=$(fetch --output /dev/null --write-out '%{url_effective}' "https://github.com/$REPO/releases/latest")
-    VERSION=${resolved##*/}
+    resolved=$(fetch --output /dev/null --write-out '%{url_effective}' "https://github.com/$REPO/releases/latest") ||
+        fail "Cannot find the latest release for $REPO. Check https://github.com/$REPO/releases"
+    case "$resolved" in
+        "https://github.com/$REPO/releases/tag/"*) VERSION=${resolved##*/} ;;
+        *) fail "No published release is available for $REPO yet. Wait for the Release workflow to finish: https://github.com/$REPO/actions/workflows/release.yml" ;;
+    esac
 fi
 case "$VERSION" in v*) ;; *) VERSION="v$VERSION" ;; esac
 case "$VERSION" in
