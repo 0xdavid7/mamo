@@ -26,7 +26,7 @@ case "$(uname -m)" in
     *) fail 'Only x86-64 and ARM64 are supported' ;;
 esac
 
-fetch() { curl --proto '=https' --tlsv1.2 --fail --silent --show-error --location --retry 3 --connect-timeout 15 --max-time 180 "$@"; }
+fetch() { curl --proto '=https' --proto-redir '=https' --tlsv1.2 --fail --silent --show-error --location --retry 3 --connect-timeout 15 --max-time 180 "$@"; }
 if [ "$VERSION" = latest ]; then
     resolved=$(fetch --output /dev/null --write-out '%{url_effective}' "https://github.com/$REPO/releases/latest") ||
         fail "Cannot find the latest release for $REPO. Check https://github.com/$REPO/releases"

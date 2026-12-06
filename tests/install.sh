@@ -29,7 +29,7 @@ url=''
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --output) output=$2; shift 2 ;;
-        --proto|--tlsv1.2|--retry|--connect-timeout|--max-time|--write-out)
+        --proto|--proto-redir|--tlsv1.2|--retry|--connect-timeout|--max-time|--write-out)
             if [ "$1" = --tlsv1.2 ]; then shift; else shift 2; fi ;;
         --fail|--silent|--show-error|--location) shift ;;
         *) url=$1; shift ;;

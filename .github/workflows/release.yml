@@ -51,6 +51,8 @@ jobs:
           cargo build --locked --release --target ${{ matrix.target }}
       - name: Smoke-test binary
         run: ./target/${{ matrix.target }}/release/mamo --json --no-containers --interval 0.2 | jq -e '.memory_total > 0'
+      - name: Test updater offline
+        run: sh tests/update.sh ./target/${{ matrix.target }}/release/mamo
       - name: Package
         shell: bash
         run: |

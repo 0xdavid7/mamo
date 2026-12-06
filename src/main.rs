@@ -4,9 +4,10 @@ mod metrics;
 mod process;
 mod process_ui;
 mod ui;
+mod update;
 
 use anyhow::{bail, Context, Result};
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use metrics::{Collector, Containers, Snapshot};
 use std::{
@@ -22,9 +23,12 @@ use std::{
 #[derive(Parser)]
 #[command(
     version,
+    args_conflicts_with_subcommands = true,
     about = "Native Linux/macOS system dashboard. No root required."
 )]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Commands>,
     /// Sampling interval in seconds (minimum 0.2)
     #[arg(long, default_value_t = 1.0)]
     interval: f64,
@@ -37,6 +41,12 @@ struct Args {
     /// Print one JSON snapshot and exit
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Update this installation to the latest official release (no sudo)
+    Update,
 }
 
 fn run_ui(shared: Arc<Mutex<Snapshot>>, scope: &str, sampler: &thread::Thread) -> Result<()> {
@@ -198,6 +208,9 @@ fn run_ui(shared: Arc<Mutex<Snapshot>>, scope: &str, sampler: &thread::Thread) -
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(Commands::Update) = args.command {
+        return update::run();
+    }
     if !args.interval.is_finite() || !(0.2..=3600.0).contains(&args.interval) {
         bail!("--interval must be a finite number between 0.2 and 3600 seconds");
     }

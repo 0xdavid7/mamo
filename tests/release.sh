@@ -45,6 +45,7 @@ make_repo() {
     cp "$root/scripts/release.sh" scripts/release.sh
     printf '#!/bin/sh\nexit 0\n' > tests/install.sh
     printf '#!/bin/sh\nexit 0\n' > tests/release.sh
+    printf '#!/bin/sh\nexit 0\n' > tests/update.sh
     printf '[package]\nname = "mamo"\nversion = "0.2.2"\n' > Cargo.toml
     printf 'name = "mamo"\nversion = "0.2.2"\n' > Cargo.lock
     git add .

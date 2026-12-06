@@ -4,7 +4,7 @@ A native, keyboard-driven system dashboard for **Linux and macOS**. Built with R
 
 ## One-command install
 
-After the first GitHub release has been published:
+Install the latest public release:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/0xdavid7/mamo/main/install.sh | sh
@@ -27,6 +27,20 @@ VERSION=v0.2.0 INSTALL_DIR="$HOME/bin" sh install.sh
 ```
 
 Linux release binaries use musl so they do not depend on a particular glibc version. macOS binaries are provided separately for Intel and Apple Silicon. SHA-256 checks detect corrupted or mismatched downloads; they are not independent signatures, and you must trust the GitHub repository and HTTPS connection.
+
+### Updating
+
+After installing a version that includes the updater (**v0.4.0 or newer**), run:
+
+```sh
+mamo update
+```
+
+It checks the latest official stable release, skips equal/older versions, downloads the appropriate binary, verifies its SHA-256 checksum, and atomically replaces the running installation. Run `mamo` again afterward. It updates the actual executable location (following symlinks), not a guessed PATH location. No sudo is invoked; you need write access to that installation directory. Recognized package-managed locations are refused—use your package manager instead. A renamed executable must be reinstalled as `mamo` before self-updating.
+
+The updater uses the **embedded installer from your installed binary**, not a downloaded shell script. It requires `/bin/sh`, `curl`, `tar`, and `sha256sum` or `shasum`, plus standard Unix utilities and HTTPS access to GitHub. Failed downloads, verification, or staging leave the previous binary in place. `mamo update --help` shows command help; dashboard options such as `--json` cannot be combined with `update`.
+
+**Upgrading from v0.3.0 or earlier:** run the installer command above once. Those versions do not recognize `mamo update`. After that, use `mamo update` for future upgrades. Rerunning the installer also remains a repair/reinstall option.
 
 ## Build and run
 
@@ -112,6 +126,7 @@ mamo --all-users        # include all regular users
 mamo --no-containers    # do not invoke Docker or Podman
 mamo --json             # one JSON snapshot, then exit
 mamo --help
+mamo update            # update this installation to the latest stable release
 ```
 
 The first sample is primed before publication so CPU rates have a baseline. JSON mode waits one interval before sampling, then queries containers (up to approximately four additional seconds). The JSON schema differs from the earlier Python prototype.
@@ -137,7 +152,7 @@ Only processes owned by your current user can be stopped, even with `--all-users
 
 **How to decide:** save your work and prefer the app's normal Quit action. Stop only apps you recognize and are no longer using. High CPU/RAM alone does not mean an app is unnecessary. Shared runtimes such as `node` or `python` may support active servers, editors or agents; inspect their command and parent. Desktop/session, network, audio and security services should generally be left running. Mamo shows conservative name-based warnings, not a reliable safe/unsafe verdict. Stopping one process is not necessarily the same as closing every process belonging to an app.
 
-Outside an explicitly confirmed process-stop request, mamo only observes: it does not manage containers, change permissions, or adjust power settings.
+The dashboard only observes outside an explicitly confirmed process-stop request: it does not manage containers, change permissions, or adjust power settings. The separate, explicitly invoked `mamo update` command downloads and replaces the installed executable as described above.
 
 ## CI and automatic releases
 

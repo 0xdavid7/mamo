@@ -117,6 +117,7 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --locked --release
+sh tests/update.sh ./target/release/mamo
 sh tests/install.sh
 bash tests/release.sh
 [[ -z "$(git status --porcelain --untracked-files=all)" ]] || fail 'Checks modified the working tree; review changes before releasing'
