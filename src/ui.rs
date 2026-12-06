@@ -23,6 +23,14 @@ pub struct App {
     pub search: String,
     pub searching: bool,
     pub stop_requests: std::collections::HashSet<(u32, u64)>,
+    pub details: Option<(crate::metrics::Process, u64)>,
+    pub details_scroll: usize,
+    pub individual: bool,
+    pub advance_after_stop: bool,
+    pub row_key: Option<crate::process_ui::RowKey>,
+    pub expanded: std::collections::HashSet<crate::process::Identity>,
+    pub group_membership:
+        std::collections::HashMap<crate::process::Identity, crate::process::Identity>,
 }
 pub fn human(mut value: f64) -> String {
     for unit in ["B", "KiB", "MiB", "GiB", "TiB"] {
@@ -97,15 +105,72 @@ fn meter(label: String, value: f64, width: u16) -> Line<'static> {
         Span::raw(format!("] {label}")),
     ])
 }
+// Wrap even unbroken paths/commands, measuring terminal cell width rather than bytes.
+fn wrapped_details(value: &str, width: u16) -> Vec<Line<'static>> {
+    let width = width.max(1) as usize;
+    let mut lines = Vec::new();
+    for source in value.split('\n') {
+        let mut row = String::new();
+        let mut cells = 0;
+        for ch in clean(source).chars() {
+            let size = Span::raw(ch.to_string()).width();
+            if cells + size > width && !row.is_empty() {
+                lines.push(text(std::mem::take(&mut row)));
+                cells = 0;
+            }
+            row.push(ch);
+            cells += size;
+        }
+        lines.push(text(row));
+    }
+    lines
+}
+
 impl App {
+    pub fn open_details(&mut self, timestamp: u64) {
+        if let Some(p) = self.selected.clone() {
+            self.details = Some((p, self.paused.as_ref().map_or(timestamp, |s| s.timestamp)));
+            self.details_scroll = 0;
+        }
+    }
+
+    pub fn details_key(&mut self, key: crossterm::event::KeyCode, height: u16) {
+        use crossterm::event::KeyCode;
+        match key {
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('d' | 'q') => self.details = None,
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.details_scroll = self.details_scroll.saturating_add(1)
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.details_scroll = self.details_scroll.saturating_sub(1)
+            }
+            KeyCode::PageDown => {
+                self.details_scroll = self
+                    .details_scroll
+                    .saturating_add(height.saturating_sub(6).max(1) as usize)
+            }
+            KeyCode::PageUp => {
+                self.details_scroll = self
+                    .details_scroll
+                    .saturating_sub(height.saturating_sub(6).max(1) as usize)
+            }
+            KeyCode::Home => self.details_scroll = 0,
+            _ => {}
+        }
+    }
+
     pub fn record_stop_request(&mut self, target: &crate::metrics::Process) {
         self.stop_requests.insert((target.pid, target.start_time));
+        self.advance_after_stop = true;
+        self.row_key = None;
         self.selected = None;
         self.selection_delta = 0;
     }
 
     pub fn set_search(&mut self, query: String) {
         self.search = query;
+        self.advance_after_stop = false;
+        self.row_key = None;
         self.selected = None;
         self.selection_delta = 0;
         self.offset = 0;
@@ -133,7 +198,8 @@ impl App {
     }
 
     pub fn render(&mut self, frame: &mut Frame, snapshot: &Snapshot, scope: &str) {
-        let s = self.paused.as_ref().unwrap_or(snapshot);
+        let frozen = self.paused.clone();
+        let s = frozen.as_ref().unwrap_or(snapshot);
         let area = frame.area();
         let [header, body, footer] = Layout::vertical([
             Constraint::Length(3),
@@ -161,9 +227,9 @@ impl App {
         frame.render_widget(Paragraph::new(vec![heading(title), text(tabs)]), header);
         frame.render_widget(
             Paragraph::new(if self.searching {
-                format!("Search name: {}▏ · Enter apply · Esc clear", self.search)
+                format!("Search context: {}▏ · Enter apply · Esc clear", self.search)
             } else if self.page == 1 {
-                "/ search · ↑↓ select · x stop · c/m sort · Tab views · q quit".into()
+                "/ search · ↑↓ select · Enter details · x stop · q quit".into()
             } else {
                 "q quit · h notes · 1–4/Tab views · ↑↓ scroll · c/m sort · Space pause".into()
             })
@@ -182,12 +248,49 @@ impl App {
             return;
         }
         if let Some(review) = &self.review {
+            let lines = wrapped_details(&review.details, body.width.saturating_sub(2));
+            let maximum = lines
+                .len()
+                .saturating_sub(body.height.saturating_sub(2) as usize);
+            self.review_scroll = self
+                .review_scroll
+                .min(maximum.min(u16::MAX as usize) as u16);
             frame.render_widget(
-                Paragraph::new(review.details.clone())
-                    .scroll((self.review_scroll, 0))
-                    .wrap(ratatui::widgets::Wrap { trim: false })
-                    .block(Block::bordered().title("Stop? · y confirm · Esc cancel · ↑↓ scroll")),
+                Paragraph::new(
+                    lines
+                        .into_iter()
+                        .skip(self.review_scroll as usize)
+                        .collect::<Vec<_>>(),
+                )
+                .block(Block::bordered().title("Stop? · y confirm · Esc cancel · ↑↓ scroll")),
                 body,
+            );
+            frame.render_widget(
+                Paragraph::new("y confirm individual stop · n/Esc cancel · ↑↓ scroll"),
+                footer,
+            );
+            return;
+        }
+        if let Some((process, timestamp)) = &self.details {
+            let lines = wrapped_details(
+                &crate::process::details(process, *timestamp),
+                body.width.saturating_sub(2),
+            );
+            let visible = body.height.saturating_sub(2) as usize;
+            self.details_scroll = self.details_scroll.min(lines.len().saturating_sub(visible));
+            frame.render_widget(
+                Paragraph::new(
+                    lines
+                        .into_iter()
+                        .skip(self.details_scroll)
+                        .collect::<Vec<_>>(),
+                )
+                .block(Block::bordered().title("Details · read-only · ↑↓/Pg scroll · Esc back")),
+                body,
+            );
+            frame.render_widget(
+                Paragraph::new("↑↓/Pg scroll · Home top · Enter/Esc back · no stop here"),
+                footer,
             );
             return;
         }
@@ -205,7 +308,11 @@ impl App {
             }
             .then_with(|| a.pid.cmp(&b.pid))
         });
-        let mut selected_row = None;
+        if self.page == 1 {
+            self.render_processes(frame, &processes, body, footer, scope);
+            return;
+        }
+        let selected_row: Option<usize> = None;
         let mut lines = Vec::new();
         let content = if self.page == 0 {
             let [meters, content] =
@@ -338,83 +445,7 @@ impl App {
             content
         } else {
             match self.page {
-                1 => {
-                    let total = processes.len();
-                    let query = self.search.to_lowercase();
-                    processes.retain(|p| p.name.to_lowercase().contains(&query));
-                    lines.push(heading(format!(
-                        "PROCESSES · {scope} · {}/{} · sorted by {}",
-                        processes.len(),
-                        total,
-                        if self.memory_sort { "RAM" } else { "CPU" }
-                    )));
-                    if !self.search.is_empty() || self.searching {
-                        lines.push(text(format!(
-                            "Name filter: {} · Enter applies · / edits · Esc clears",
-                            self.search
-                        )));
-                    }
-                    note(&mut lines, "Select with arrows, x to review/stop. Only stop recognized apps you no longer need. High usage does not mean unnecessary. Save work first.", body.width.saturating_sub(2));
-                    if !self.message.is_empty() {
-                        note(&mut lines, &self.message, body.width.saturating_sub(2));
-                    }
-                    lines.push(heading(
-                        "      PID    CPU%        RAM  USER             NAME / STATUS",
-                    ));
-                    let index = self
-                        .selected
-                        .as_ref()
-                        .and_then(|selected| {
-                            processes.iter().position(|p| {
-                                p.pid == selected.pid && p.start_time == selected.start_time
-                            })
-                        })
-                        .or_else(|| {
-                            processes
-                                .iter()
-                                .position(|p| !self.stop_requests.contains(&(p.pid, p.start_time)))
-                        });
-                    let index = index
-                        .or_else(|| {
-                            (self.selection_delta != 0 && !processes.is_empty()).then_some(0)
-                        })
-                        .map(|index| {
-                            index
-                                .saturating_add_signed(self.selection_delta)
-                                .min(processes.len().saturating_sub(1))
-                        });
-                    self.selection_delta = 0;
-                    self.selected = index.and_then(|index| processes.get(index)).cloned();
-                    if !processes.is_empty() && index.is_none() {
-                        lines.push(text("Stop already requested for all matches; waiting for exit. ↑↓ selects again."));
-                    }
-                    if processes.is_empty() {
-                        lines.push(text(
-                            "No matching processes. Press / to edit or Esc to clear.",
-                        ));
-                    }
-                    for (i, p) in processes.into_iter().enumerate() {
-                        let mut row = text(format!(
-                            "{} {:7} {:7.1} {:>10}  {:16} {} [{}]",
-                            if Some(i) == index { "›" } else { " " },
-                            p.pid,
-                            p.cpu,
-                            human(p.memory as f64),
-                            p.user.chars().take(16).collect::<String>(),
-                            p.name,
-                            if self.stop_requests.contains(&(p.pid, p.start_time)) {
-                                format!("{} · stop requested", p.status)
-                            } else {
-                                p.status
-                            }
-                        ));
-                        if Some(i) == index {
-                            selected_row = Some(lines.len());
-                            row = row.style(Style::default().fg(Color::Cyan).bold());
-                        }
-                        lines.push(row);
-                    }
-                }
+                1 => unreachable!("process view rendered separately"),
                 2 => {
                     lines.push(heading(format!(
                         "RUNNING CONTAINERS · {} · refresh every 5s",
@@ -509,6 +540,7 @@ mod tests {
                 status: "Running".into(),
                 read: 0.0,
                 write: 0.0,
+                context: Default::default(),
             }
         }
         let mut snapshot = Snapshot {
@@ -518,6 +550,7 @@ mod tests {
         };
         let mut app = App {
             page: 1,
+            individual: true,
             ..Default::default()
         };
         let mut terminal = Terminal::new(TestBackend::new(60, 16)).unwrap();
@@ -558,12 +591,14 @@ mod tests {
                     status: "Running".into(),
                     read: 0.0,
                     write: 0.0,
+                    context: Default::default(),
                 })
                 .collect(),
             ..Default::default()
         };
         let mut app = App {
             page: 1,
+            individual: true,
             ..Default::default()
         };
         let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
@@ -613,12 +648,14 @@ mod tests {
                     status: "Running".into(),
                     read: 0.0,
                     write: 0.0,
+                    context: Default::default(),
                 })
                 .collect(),
             ..Default::default()
         };
         let mut app = App {
             page: 1,
+            individual: true,
             ..Default::default()
         };
         app.set_search("test-app".into());
@@ -657,6 +694,7 @@ mod tests {
             status: "Running".into(),
             read: 0.0,
             write: 0.0,
+            context: Default::default(),
         };
         snapshot.processes.push(new_process);
         terminal.draw(|f| app.render(f, &snapshot, "test")).unwrap();
@@ -684,6 +722,53 @@ mod tests {
         app.edit_search(KeyCode::Esc);
         assert!(!app.searching);
         assert!(app.search.is_empty());
+    }
+
+    #[test]
+    fn read_only_details_wrap_and_scroll_at_minimum_size() {
+        use crossterm::event::KeyCode;
+        let p = crate::metrics::Process {
+            pid: 123,
+            name: "node".into(),
+            context: crate::process::Context {
+                directory: Some(format!("/project/{}", "界".repeat(100))),
+                arguments: vec!["node".into(), "server.js".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let snapshot = Snapshot {
+            timestamp: 100,
+            processes: vec![p.clone()],
+            ..Default::default()
+        };
+        let mut app = App {
+            page: 1,
+            selected: Some(p.clone()),
+            ..Default::default()
+        };
+        app.open_details(100);
+        assert!(app.review.is_none());
+        let lines = wrapped_details(&crate::process::details(&p, 100), 58);
+        assert!(lines.iter().all(|l| l.width() <= 58));
+        let mut terminal = Terminal::new(TestBackend::new(60, 16)).unwrap();
+        terminal.draw(|f| app.render(f, &snapshot, "test")).unwrap();
+        app.details_key(KeyCode::PageDown, 16);
+        terminal.draw(|f| app.render(f, &snapshot, "test")).unwrap();
+        assert!(app.details_scroll > 0);
+        app.details_key(KeyCode::Home, 16);
+        assert_eq!(app.details_scroll, 0);
+        // A details view is never promoted to a stop review by action letters.
+        app.details_key(KeyCode::Char('x'), 16);
+        assert!(app.review.is_none());
+        app.details_key(KeyCode::Esc, 16);
+        assert!(app.details.is_none());
+        app.paused = Some(Snapshot {
+            timestamp: 50,
+            ..snapshot.clone()
+        });
+        app.open_details(100);
+        assert_eq!(app.details.as_ref().unwrap().1, 50);
     }
 
     #[test]

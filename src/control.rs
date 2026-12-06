@@ -36,27 +36,33 @@ fn validate<'a>(system: &'a System, target: &Process) -> Result<&'a sysinfo::Pro
     Ok(process)
 }
 
-pub fn review(target: Process) -> Result<Review> {
+pub fn review(mut target: Process) -> Result<Review> {
     let system = System::new_all();
     let process = validate(&system, &target)?;
-    let command = clean(
-        &process
-            .cmd()
-            .iter()
-            .map(|s| s.to_string_lossy())
-            .collect::<Vec<_>>()
-            .join(" "),
-    );
-    let parent = process
-        .parent()
-        .and_then(|pid| system.process(pid))
-        .map(|p| clean(&p.name().to_string_lossy()))
-        .unwrap_or_else(|| "unknown".into());
-    let details = format!(
-        "App/process: {} (PID {})\nOwner: {} · Parent: {}\nCommand: {}\n\n{}\n\nStopping may lose unsaved work or interrupt dependent apps. Prefer quitting the app normally. Services may restart automatically. This sends SIGTERM only; it does not uninstall anything.\n\n[y] Confirm stop    [n / Esc] Cancel",
-        target.name, target.pid, target.user, parent, command, guidance(&target.name)
-    );
+    // Refresh context only after validating the exact individual identity.
+    target.context = crate::process::Context::collect(process, &system);
+    let details = review_details(&target);
     Ok(Review { target, details })
+}
+
+fn review_details(target: &Process) -> String {
+    let (category, label) = crate::process::recognition(target);
+    let parent = target
+        .context
+        .parent
+        .map(|(pid, _)| {
+            format!(
+                "{} (PID {pid})",
+                crate::process::known(&target.context.parent_name)
+            )
+        })
+        .unwrap_or_else(|| "Unknown".into());
+    format!(
+        "Stop this individual process?\nApp/task: {label}\n{} · executable/name-based hint only\nApp/process: {} (PID {})\nOwner: {} · Parent: {}\nExecutable: {}\nCommand: {}\nDirectory / project context: {}\n\n{}\n\nScope: SIGTERM is sent only to PID {}. Child processes are not separately targeted. This is not an entire-app or group stop.\n\nStopping may lose unsaved work or interrupt dependent apps, servers, or connections. Prefer quitting the app normally. The process may ignore SIGTERM; services may restart automatically. It does not uninstall anything.\n\n[y] Confirm stop    [n / Esc] Cancel",
+        category.label(), target.name, target.pid, target.user, parent,
+        crate::process::known(&target.context.executable), target.context.command(),
+        crate::process::known(&target.context.directory), guidance(&target.name), target.pid
+    )
 }
 
 pub fn stop(target: &Process) -> Result<String> {
@@ -75,6 +81,33 @@ pub fn stop(target: &Process) -> Result<String> {
 
 pub fn guidance(name: &str) -> &'static str {
     let name = name.to_ascii_lowercase();
+    if ["node", "nodejs", "npm", "npx", "bun", "deno"].contains(&name.as_str()) {
+        return "JavaScript runtime/development tool: may support an active server, agent, build, or editor. Check the command and parent; stopping it may interrupt that work. Name-based hint only, not a safety verdict.";
+    }
+    if name == "python"
+        || name == "python3"
+        || name
+            .strip_prefix("python3.")
+            .is_some_and(|v| !v.is_empty() && v.chars().all(|c| c.is_ascii_digit()))
+    {
+        return "Python runtime: may run a script, server, automation task, or agent. Check the command and parent; stopping it may interrupt active work. Name-based hint only, not a safety verdict.";
+    }
+    if [
+        "firefox",
+        "firefox-bin",
+        "chrome",
+        "chromium",
+        "chromium-browser",
+        "google chrome",
+        "safari",
+    ]
+    .contains(&name.as_str())
+    {
+        return "Browser hint: this may be the main browser or a helper for tabs, extensions, or rendering. Stopping one process can interrupt browsing or lose unsaved form data; prefer closing tabs or quitting the browser normally.";
+    }
+    if ["code", "code-insiders", "electron"].contains(&name.as_str()) {
+        return "Editor/Electron application hint: may host documents, extensions, terminals, or background tasks. Save work and prefer the app's normal Quit action; stopping a helper may disrupt the app.";
+    }
     if [
         "systemd",
         "launchd",
@@ -96,9 +129,9 @@ pub fn guidance(name: &str) -> &'static str {
     {
         "CAUTION: name suggests a session, audio, security, or network service. Stopping it may disrupt your desktop or connections. Name-based hint only."
     } else if [
-        "node",
-        "python",
         "java",
+        "go",
+        "ruby",
         "pi",
         "hermes",
         "herdr-core",
@@ -129,6 +162,7 @@ mod tests {
             status: String::new(),
             read: 0.0,
             write: 0.0,
+            context: Default::default(),
         }
     }
     #[test]
@@ -139,6 +173,24 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("protected"));
+        if let Some(parent) = system
+            .process(Pid::from_u32(target.pid))
+            .and_then(|p| p.parent())
+            .and_then(|pid| system.process(pid))
+        {
+            let mut ancestor = target.clone();
+            ancestor.pid = parent.pid().as_u32();
+            ancestor.start_time = parent.start_time();
+            ancestor.name = clean(&parent.name().to_string_lossy());
+            assert!(validate(&system, &ancestor).is_err());
+        }
+        let original_name = target.name.clone();
+        target.name = "different-identity".into();
+        assert!(validate(&system, &target)
+            .unwrap_err()
+            .to_string()
+            .contains("identity"));
+        target.name = original_name;
         target.start_time += 1;
         assert!(validate(&system, &target)
             .unwrap_err()
@@ -148,11 +200,57 @@ mod tests {
         assert!(validate(&system, &target).is_err());
     }
     #[test]
+    fn rejects_other_owners_when_visible() {
+        let system = System::new_all();
+        let uid = unsafe { libc::getuid() };
+        // Some restricted environments expose no other user's processes.
+        if let Some(p) = system
+            .processes()
+            .values()
+            .find(|p| p.pid().as_u32() > 1 && p.user_id().is_some_and(|owner| **owner != uid))
+        {
+            let target = Process {
+                pid: p.pid().as_u32(),
+                start_time: p.start_time(),
+                name: clean(&p.name().to_string_lossy()),
+                ..Default::default()
+            };
+            assert!(validate(&system, &target)
+                .unwrap_err()
+                .to_string()
+                .contains("owned"));
+        }
+    }
+
+    #[test]
     fn guidance_never_promises_safety() {
         assert!(guidance("node").contains("command and parent"));
+        assert!(guidance("python3.12").contains("Python runtime"));
+        assert!(guidance("firefox").contains("unsaved form"));
         assert!(guidance("pipewire").contains("CAUTION"));
         assert!(guidance("unknown-app").contains("cannot know"));
     }
+    #[test]
+    fn review_explains_context_and_individual_scope() {
+        let mut target = own_target();
+        target.name = "node".into();
+        target.context.directory = Some("/work/mamo".into());
+        target.context.arguments = vec!["node".into(), "server.js".into()];
+        let text = review_details(&target);
+        for expected in [
+            "Development",
+            "/work/mamo",
+            "server.js",
+            "Child processes are not separately targeted",
+            "not an entire-app or group stop",
+            "may ignore SIGTERM",
+            "[y] Confirm stop",
+            "command and parent",
+        ] {
+            assert!(text.contains(expected), "{expected}");
+        }
+    }
+
     #[test]
     fn gracefully_stops_only_a_disposable_child() {
         use std::process::{Command, Stdio};
@@ -167,12 +265,16 @@ mod tests {
         target.pid = child.id();
         target.start_time = p.start_time();
         target.name = clean(&p.name().to_string_lossy());
-        let result = review(target).and_then(|r| stop(&r.target));
+        let result = review(target.clone()).and_then(|r| stop(&r.target));
         if result.is_err() {
             let _ = child.kill();
         }
         let status = child.wait().unwrap();
         assert!(result.is_ok(), "{result:?}");
         assert!(!status.success());
+        assert!(
+            review(target).is_err(),
+            "Exited or changed identity must not remain stoppable"
+        );
     }
 }

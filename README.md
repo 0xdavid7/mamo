@@ -51,7 +51,7 @@ Build on each target OS; a Linux executable does not run on macOS. Once built, t
 ## Views
 
 1. **Overview:** CPU utilization and logical core count, RAM and swap, battery/charging state, disk space, user-process disk I/O, temperatures, network rates, container and process summaries. Scroll to see all sections.
-2. **Processes:** PID, CPU, resident memory, owner, process name and status. Defaults to your account, including its background processes.
+2. **Processes:** expandable app/task groups by default, with CPU, approximate summed resident memory and process counts. Press `g` for individual processes. Inspect commands, directories, parent relationships, owner, status and age in read-only details. Defaults to your account, including its background processes.
 3. **Containers:** running Docker and Podman containers, image, name, ID and status. Engine errors are shown rather than mistaken for an empty list. Checks run independently of sampling and rendering, every five seconds, with a two-second timeout per engine.
 4. **Network:** interfaces with assigned IP addresses (excluding loopback), receive/transmit rates, cumulative counters and IP addresses. This is local traffic, not an internet connectivity test.
 
@@ -76,7 +76,13 @@ Rates describe actual interface traffic, not maximum connection speed. VPN traff
 | `↑` / `↓`, `k` / `j` | Select a process in view 2; scroll other views |
 | `Page Up` / `Page Down`, `Home` | Scroll a page / return to top |
 | `c` / `m` | Sort processes by CPU / RAM |
-| `/` | In view 2, search by process name (case-insensitive substring) |
+| `g` | In view 2, toggle grouped / individual processes |
+| `Enter` / `→` | In view 2, expand/collapse a group or open individual process details |
+| `←` | Collapse the selected group, or the selected child's group |
+| `d` | Open read-only details for a selected individual process |
+| `↑↓`, `j/k`, `Page Up/Down`, `Home` | In details, scroll / return to top |
+| `Enter`, `d`, `Esc`, `q` | Close details and return to the process list |
+| `/` | In view 2, search name, friendly label, command/executable, directory or PID (case-insensitive substring) |
 | `Enter` / `Esc` | While searching, apply / clear the filter; Esc also clears an applied filter |
 | `x` | In view 2, review the selected process before requesting a stop |
 | `y` / `n`, `Esc` | In the stop review, confirm / cancel (`↑↓` scrolls the review) |
@@ -84,7 +90,19 @@ Rates describe actual interface traffic, not maximum connection speed. VPN traff
 | `Space` | Pause/resume the displayed snapshot |
 | `q`, `Esc`, `Ctrl-C` | Quit |
 
-Minimum terminal size: 60 columns × 16 rows. Resizing is automatic. Long table rows are clipped to the terminal width; container engine errors are split across lines for readability.
+Minimum terminal size: 60 columns × 16 rows. Resizing is automatic. Process labels are clipped to keep resource columns visible; full commands and paths wrap in scrollable details. Other long table rows are clipped to the terminal width; container engine errors are split across lines for readability.
+
+### Understanding apps and tasks
+
+Open **view 2**. Use **↑/↓** to select a group, **Enter** to expand it, then select an individual process and press **Enter** or **d** for read-only details. You do not need to initiate a stop request to inspect a process. Press **Esc** to return. Use **g** to switch to a flat individual-process list; **c/m** sorts by CPU/RAM in either mode, and **Space** freezes/resumes the displayed snapshot.
+
+Development rows include the directory basename and command arguments when available, helping distinguish jobs sharing names such as `node` or `python`. Details show the full available command/executable, directory (project context, not guaranteed project detection), parent name/PID, process name/PID, owner, status, age and resource readings. Missing metadata is **Unknown**. Details are a fixed, read-only snapshot and can outlive the process; live identity is checked again before any stop. Commands and directories can contain sensitive information—take care when sharing your terminal or screenshots. This additional context is not included in default JSON output.
+
+Application, development and background-service labels are **executable/name-based hints**, not authoritative identification or safety verdicts. Unidentified items remain visible as separate expandable groups. Group membership uses verified parent identities within the sampled user scope, not matching names alone. Shells, service managers, unknown ancestors, unavailable parents and distinct readable development directories form boundaries. Consequently, some related work may remain in separate groups; two unrelated `node` jobs are not merged merely because their names or directories match. Expand a group to inspect its individual members; a group is never itself a stop target.
+
+**Group RAM≈ is an approximate sum of RSS:** shared pages may be counted more than once, so it is not the amount of memory guaranteed to be freed by stopping a task. CPU is summed across members and can exceed 100% across cores. Search filters individual members while preserving their available ancestry: group totals and counts describe only matching members, not necessarily the whole app. The matching/total count in the title counts processes.
+
+Age, repeated names, low activity, and high resource use do **not** establish redundancy. Mamo does not score processes as unnecessary or safe to stop.
 
 ## Options
 
@@ -111,9 +129,9 @@ The first sample is primed before publication so CPU rates have a baseline. JSON
 
 ### Stopping a process
 
-Open **view 2**, optionally press **`/`**, type part of a process name (for example `firefox`), and press **Enter**. Search is a case-insensitive substring match on the process name, not its full command line. Backspace edits the search; **Esc** clears it. The count shows matching/total processes. While typing, shortcut letters such as `x` are search text, not actions.
+Open **view 2**, optionally press **`/`**, type a name, command, directory or PID (for example `firefox`, `server.js`, or `mamo`), and press **Enter**. Search is a case-insensitive substring match across available process names, friendly labels, commands/executables, directories and PIDs. Backspace edits the search; **Esc** clears it. The count shows matching/total processes. While typing, shortcut letters such as `x` are search text, not actions.
 
-Select a matching process with **↑/↓**, and press **`x`**. Only the selected process is targeted, never every search match; stopping a process does not uninstall the app. Review its name, PID, owner, parent and command, then press **`y`** to request a graceful stop (SIGTERM), or **`n` / `Esc`** to cancel. The review target stays fixed while you decide, even if CPU sorting changes. After a successful request, mamo selects another matching process that has not already received a request and wakes the sampler to refresh the list. Pending processes stay visible with a `stop requested` marker until they exit; this marker does not mean termination succeeded. If every match has a pending request, use arrows to select one again for review. Resume live updates before stopping a process from a paused view.
+Expand a group with **Enter** and select an individual matching process with **↑/↓**, or press **g** for the individual list, then press **`x`**. Selecting a group never implicitly targets its root process. Only the selected individual process is targeted, never the group or every search match; child processes are not separately targeted, and stopping a process does not uninstall the app. Review its name, PID, owner, parent and command, then press **`y`** to request a graceful stop (SIGTERM), or **`n` / `Esc`** to cancel. The review target stays fixed while you decide, even if CPU sorting changes. After a successful request, mamo selects another matching process that has not already received a request (expanding its group if needed) and wakes the sampler to refresh the list. Pending processes stay visible with a `stop requested` marker until they exit; this marker does not mean termination succeeded. If every match has a pending request, use arrows to select one again for review. Resume live updates before stopping a process from a paused view.
 
 Only processes owned by your current user can be stopped, even with `--all-users`. Mamo, its parent chain, and PID 1 are protected. Ownership and process identity are checked again after confirmation; these checks reduce stale-PID mistakes but are not an absolute guarantee against OS-level PID reuse races. There is no force-kill, privilege escalation, automatic stopping, or uninstall action. A successful request does not guarantee the process has exited: apps can ignore SIGTERM, and supervised services can restart.
 

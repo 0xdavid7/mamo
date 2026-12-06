@@ -55,8 +55,10 @@ pub struct Network {
     pub total_sent: u64,
     pub addresses: Vec<String>,
 }
-#[derive(Clone, Serialize)]
+#[derive(Clone, Default, Debug, Serialize)]
 pub struct Process {
+    #[serde(skip_serializing)]
+    pub context: crate::process::Context,
     pub pid: u32,
     #[serde(skip_serializing)]
     pub start_time: u64,
@@ -114,7 +116,7 @@ pub struct Collector {
 impl Collector {
     pub fn new(all_users: bool) -> Self {
         Self {
-            system: System::new_all(),
+            system: System::new(),
             disks: Disks::new_with_refreshed_list(),
             networks: Networks::new_with_refreshed_list(),
             components: Components::new_with_refreshed_list(),
@@ -124,7 +126,16 @@ impl Collector {
         }
     }
     pub fn collect(&mut self, containers: Containers) -> Snapshot {
-        self.system.refresh_all();
+        self.system.refresh_specifics(
+            sysinfo::RefreshKind::everything().with_processes(
+                sysinfo::ProcessRefreshKind::everything()
+                    .without_environ()
+                    .without_root()
+                    .with_cmd(sysinfo::UpdateKind::Always)
+                    .with_exe(sysinfo::UpdateKind::Always)
+                    .with_cwd(sysinfo::UpdateKind::Always),
+            ),
+        );
         self.disks.refresh(true);
         self.networks.refresh(true);
         self.components.refresh(true);
@@ -174,6 +185,7 @@ impl Collector {
                 }
                 let io = p.disk_usage();
                 Some(Process {
+                    context: crate::process::Context::collect(p, &self.system),
                     pid: pid.as_u32(),
                     start_time: p.start_time(),
                     user: users

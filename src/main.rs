@@ -1,6 +1,8 @@
 mod control;
 mod explain;
 mod metrics;
+mod process;
+mod process_ui;
 mod ui;
 
 use anyhow::{bail, Context, Result};
@@ -82,6 +84,15 @@ fn run_ui(shared: Arc<Mutex<Snapshot>>, scope: &str, sampler: &thread::Thread) -
                     }
                     continue;
                 }
+                if app.details.is_some() {
+                    if key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL)
+                    {
+                        break;
+                    }
+                    app.details_key(key.code, terminal.size()?.height);
+                    continue;
+                }
                 if app.searching {
                     if key.code == KeyCode::Char('c')
                         && key.modifiers.contains(KeyModifiers::CONTROL)
@@ -98,6 +109,12 @@ fn run_ui(shared: Arc<Mutex<Snapshot>>, scope: &str, sampler: &thread::Thread) -
                 }
                 match key.code {
                     KeyCode::Char('/') if app.page == 1 => app.searching = true,
+                    KeyCode::Enter | KeyCode::Right if app.page == 1 => {
+                        app.activate_row(snapshot.timestamp)
+                    }
+                    KeyCode::Char('d') if app.page == 1 => app.open_details(snapshot.timestamp),
+                    KeyCode::Left if app.page == 1 => app.collapse_group(),
+                    KeyCode::Char('g') if app.page == 1 => app.toggle_process_mode(),
                     KeyCode::Esc if app.page == 1 && !app.search.is_empty() => {
                         app.set_search(String::new())
                     }
@@ -114,7 +131,7 @@ fn run_ui(shared: Arc<Mutex<Snapshot>>, scope: &str, sampler: &thread::Thread) -
                                 Err(error) => app.message = format!("Not stopped: {error}"),
                             }
                         } else {
-                            app.message = "No process selected. Use arrows to select; a stop may already be pending.".into();
+                            app.message = "Select an individual process first: Enter expands a group; g switches to individual mode. A stop may already be pending.".into();
                         }
                     }
                     KeyCode::Down | KeyCode::Char('j') if app.page == 1 => app.selection_delta = 1,
@@ -128,6 +145,8 @@ fn run_ui(shared: Arc<Mutex<Snapshot>>, scope: &str, sampler: &thread::Thread) -
                             -(terminal.size()?.height.saturating_sub(10).max(1) as isize)
                     }
                     KeyCode::Home if app.page == 1 => {
+                        app.advance_after_stop = false;
+                        app.row_key = None;
                         app.selected = None;
                         app.offset = 0;
                     }
