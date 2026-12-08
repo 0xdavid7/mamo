@@ -133,6 +133,8 @@ pub fn run() -> Result<()> {
         bail!("Update failed. The installer keeps the existing binary until verified atomic replacement succeeds. Check network access, required tools, and write permission; no sudo is invoked.");
     }
     println!("Update complete. Run mamo again to use {tag}.");
+    #[cfg(target_os = "macos")]
+    println!("A menu-bar monitor already running keeps the old version until restarted. If login startup is enabled, run mamo startup to restart it now.");
     Ok(())
 }
 

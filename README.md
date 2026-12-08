@@ -81,7 +81,28 @@ The command stays running until you choose **Quit Mamo Menu Bar** or stop it fro
 nohup "$HOME/.local/bin/mamo" --menubar >/dev/null 2>&1 &
 ```
 
-Adjust the executable path if you installed elsewhere. Launch at login is not configured automatically. `--menubar` cannot be combined with `--json`, `--all-users`, `--no-containers` or `update`, and reports an unsupported-platform error on Linux. Building on macOS requires Xcode Command Line Tools for the small native AppKit component; prebuilt binaries need no compiler.
+Adjust the executable path if you installed elsewhere. `--menubar` cannot be combined with `--json`, `--all-users`, `--no-containers`, `update` or `startup`, and reports an unsupported-platform error on Linux. Building on macOS requires Xcode Command Line Tools for the small native AppKit component; prebuilt binaries need no compiler.
+
+### Start automatically at login
+
+**Available in v0.6.0 and newer, macOS only.** Run this once from Terminal as your logged-in user, without sudo:
+
+```sh
+mamo startup
+```
+
+This starts the menu-bar monitor **in the background now** and at each future **macOS login** (not before login or as a system boot daemon). You can close Terminal. `mamo startup enable` is an equivalent explicit form. No administrator access or separate monitoring runtime is needed.
+
+```sh
+mamo startup status    # show the startup file, launchd registration, state/PID and log path
+mamo startup disable   # stop the managed instance and remove login startup
+```
+
+The command creates `~/Library/LaunchAgents/com.mamo.menubar.plist`, pointing to this installation's absolute executable path with `--menubar`. Errors go to `~/Library/Logs/mamo/menubar.log`. It uses your GUI login session and does not install anything in `/Library/LaunchDaemons`. macOS Login Items settings can also disable background items; rerunning `mamo startup` explicitly enables and restarts the managed job. Rerunning the command is safe and never creates a second managed job.
+
+**If you previously launched `mamo --menubar` or `nohup ... --menubar` yourself, quit that old instance once before enabling startup to avoid duplicate icons.** Startup commands only manage their own LaunchAgent, never manually launched processes. Choosing **Quit Mamo Menu Bar** stops the managed monitor until your next login or another `mamo startup`; it is not immediately respawned. After `mamo update`, rerun `mamo startup` to restart the background monitor using the new binary now (otherwise it picks up the updated binary at next login). If you move the executable, rerun `mamo startup` from the new installation.
+
+Startup is opt-in and is not enabled by installation or update. An existing unrelated file or symlink at the LaunchAgent path is not overwritten. If activation fails, the command reports the error and attempts to restore the previous configuration/job; use `status` and the error log to inspect it before retrying.
 
 ## Views
 
@@ -149,6 +170,7 @@ mamo --json             # one JSON snapshot, then exit
 mamo --menubar          # native macOS menu-bar CPU, RAM and storage percentages
 mamo --help
 mamo update            # update this installation to the latest stable release
+mamo startup           # macOS: menu bar in background now and automatically at login
 ```
 
 The first sample is primed before publication so CPU rates have a baseline. JSON mode waits one interval before sampling, then queries containers (up to approximately four additional seconds). The JSON schema differs from the earlier Python prototype.
@@ -174,7 +196,7 @@ Only processes owned by your current user can be stopped, even with `--all-users
 
 **How to decide:** save your work and prefer the app's normal Quit action. Stop only apps you recognize and are no longer using. High CPU/RAM alone does not mean an app is unnecessary. Shared runtimes such as `node` or `python` may support active servers, editors or agents; inspect their command and parent. Desktop/session, network, audio and security services should generally be left running. Mamo shows conservative name-based warnings, not a reliable safe/unsafe verdict. Stopping one process is not necessarily the same as closing every process belonging to an app.
 
-The dashboard only observes outside an explicitly confirmed process-stop request: it does not manage containers, change permissions, or adjust power settings. The separate, explicitly invoked `mamo update` command downloads and replaces the installed executable as described above.
+The dashboard only observes outside an explicitly confirmed process-stop request: it does not manage containers, change permissions, or adjust power settings. The separate, explicitly invoked `mamo update` command downloads and replaces the installed executable, and `mamo startup` manages an opt-in user LaunchAgent, as described above.
 
 ## CI and automatic releases
 

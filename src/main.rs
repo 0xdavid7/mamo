@@ -4,6 +4,7 @@ mod menubar;
 mod metrics;
 mod process;
 mod process_ui;
+mod startup;
 mod ui;
 mod update;
 
@@ -51,6 +52,11 @@ struct Args {
 enum Commands {
     /// Update this installation to the latest official release (no sudo)
     Update,
+    /// Start the macOS menu bar now and at login; defaults to enable (no sudo)
+    Startup {
+        #[command(subcommand)]
+        action: Option<startup::Action>,
+    },
 }
 
 fn run_ui(shared: Arc<Mutex<Snapshot>>, scope: &str, sampler: &thread::Thread) -> Result<()> {
@@ -212,8 +218,12 @@ fn run_ui(shared: Arc<Mutex<Snapshot>>, scope: &str, sampler: &thread::Thread) -
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    if let Some(Commands::Update) = args.command {
-        return update::run();
+    match args.command {
+        Some(Commands::Update) => return update::run(),
+        Some(Commands::Startup { action }) => {
+            return startup::run(action.unwrap_or(startup::Action::Enable))
+        }
+        None => {}
     }
     if !args.interval.is_finite() || !(0.2..=3600.0).contains(&args.interval) {
         bail!("--interval must be a finite number between 0.2 and 3600 seconds");
@@ -286,6 +296,24 @@ mod cli_tests {
     use super::*;
 
     #[test]
+    fn startup_defaults_to_enable_and_supports_explicit_actions() {
+        assert!(matches!(
+            Args::try_parse_from(["mamo", "startup"]).unwrap().command,
+            Some(Commands::Startup { action: None })
+        ));
+        for (name, expected) in [
+            ("enable", startup::Action::Enable),
+            ("disable", startup::Action::Disable),
+            ("status", startup::Action::Status),
+        ] {
+            assert!(
+                matches!(Args::try_parse_from(["mamo", "startup", name]).unwrap().command, Some(Commands::Startup { action: Some(value) }) if value == expected)
+            );
+        }
+        assert!(Args::try_parse_from(["mamo", "--json", "startup"]).is_err());
+    }
+
+    #[test]
     fn menubar_accepts_sampling_interval() {
         let args = Args::try_parse_from(["mamo", "--menubar", "--interval", "2"]).unwrap();
         assert!(args.menubar);
@@ -294,7 +322,13 @@ mod cli_tests {
 
     #[test]
     fn menubar_rejects_unrelated_modes() {
-        for option in ["--json", "--all-users", "--no-containers", "update"] {
+        for option in [
+            "--json",
+            "--all-users",
+            "--no-containers",
+            "update",
+            "startup",
+        ] {
             assert!(Args::try_parse_from(["mamo", "--menubar", option]).is_err());
         }
     }
