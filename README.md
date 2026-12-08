@@ -62,6 +62,27 @@ mamo
 
 Build on each target OS; a Linux executable does not run on macOS. Once built, the native binary needs no Rust toolchain to run (normal OS libraries still apply).
 
+## macOS menu bar
+
+**Available in v0.5.0 and newer.** Mamo includes a native macOS menu-bar mode—no SwiftBar, monitoring daemon, or extra runtime is required:
+
+```sh
+mamo --menubar
+mamo --menubar --interval 2   # sample every two seconds (default: one)
+```
+
+The menu bar shows **CPU 12% · RAM 64% · SSD 48%**. Click it for the individual readings, **Open Mamo in Terminal**, and **Quit Mamo Menu Bar**. There is no Dock icon. The first readings appear after one sampling interval; a dash means unavailable or still warming up. This mode only samples CPU, memory and disks: it does not scan processes, query containers or request administrator privileges.
+
+CPU is overall utilization across cores, RAM is OS-reported used memory as a percentage of total memory, and **SSD is filesystem space used, not health or activity** (HDDs are included). Storage prefers `/System/Volumes/Data`, then `/`; APFS volumes are never added together, and unrelated external drives are not substituted. Opening the full dashboard uses macOS Terminal; macOS may ask for permission to control Terminal.
+
+The command stays running until you choose **Quit Mamo Menu Bar** or stop it from the launching terminal. To launch independently of that terminal:
+
+```sh
+nohup "$HOME/.local/bin/mamo" --menubar >/dev/null 2>&1 &
+```
+
+Adjust the executable path if you installed elsewhere. Launch at login is not configured automatically. `--menubar` cannot be combined with `--json`, `--all-users`, `--no-containers` or `update`, and reports an unsupported-platform error on Linux. Building on macOS requires Xcode Command Line Tools for the small native AppKit component; prebuilt binaries need no compiler.
+
 ## Views
 
 1. **Overview:** CPU utilization and logical core count, RAM and swap, battery/charging state, disk space, user-process disk I/O, temperatures, network rates, container and process summaries. Scroll to see all sections.
@@ -125,6 +146,7 @@ mamo --interval 2       # sample every two seconds (0.2–3600)
 mamo --all-users        # include all regular users
 mamo --no-containers    # do not invoke Docker or Podman
 mamo --json             # one JSON snapshot, then exit
+mamo --menubar          # native macOS menu-bar CPU, RAM and storage percentages
 mamo --help
 mamo update            # update this installation to the latest stable release
 ```

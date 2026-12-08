@@ -1,5 +1,6 @@
 mod control;
 mod explain;
+mod menubar;
 mod metrics;
 mod process;
 mod process_ui;
@@ -41,6 +42,9 @@ struct Args {
     /// Print one JSON snapshot and exit
     #[arg(long)]
     json: bool,
+    /// Show CPU, RAM and system storage in the macOS menu bar (no terminal needed)
+    #[arg(long, conflicts_with_all = ["json", "all_users", "no_containers"])]
+    menubar: bool,
 }
 
 #[derive(Subcommand)]
@@ -214,6 +218,9 @@ fn main() -> Result<()> {
     if !args.interval.is_finite() || !(0.2..=3600.0).contains(&args.interval) {
         bail!("--interval must be a finite number between 0.2 and 3600 seconds");
     }
+    if args.menubar {
+        return menubar::run(Duration::from_secs_f64(args.interval));
+    }
     if !args.json && (!io::stdin().is_terminal() || !io::stdout().is_terminal()) {
         bail!("a terminal is required; use --json for non-interactive output");
     }
@@ -272,4 +279,23 @@ fn main() -> Result<()> {
         .join()
         .map_err(|_| anyhow::anyhow!("container worker panicked"))?;
     result.context("terminal UI failed")
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    #[test]
+    fn menubar_accepts_sampling_interval() {
+        let args = Args::try_parse_from(["mamo", "--menubar", "--interval", "2"]).unwrap();
+        assert!(args.menubar);
+        assert_eq!(args.interval, 2.0);
+    }
+
+    #[test]
+    fn menubar_rejects_unrelated_modes() {
+        for option in ["--json", "--all-users", "--no-containers", "update"] {
+            assert!(Args::try_parse_from(["mamo", "--menubar", option]).is_err());
+        }
+    }
 }
